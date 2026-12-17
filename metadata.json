@@ -1,0 +1,6 @@
+{
+  "name": "Challenge Risk Desk",
+  "description": "Offline XAUUSD MT5 trading challenge risk calculator, position journal, rule compliance dashboard, and losing-streak simulator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

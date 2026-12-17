@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Challenge Risk Desk</string>
+    <string name="tab_dashboard">Desk</string>
+    <string name="tab_calculator">Calculator</string>
+    <string name="tab_journal">Journal</string>
+    <string name="tab_streaks">Streaks</string>
+    <string name="tab_rules">Rules &amp; Tests</string>
+</resources>
