@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.NorthEast
 import androidx.compose.material.icons.rounded.PostAdd
 import androidx.compose.material.icons.rounded.SouthEast
@@ -28,7 +29,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,8 +59,6 @@ fun CalculatorScreen(
   onPrefillJournal: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val desk = LocalDeskColors.current
-
   BoxWithConstraints(modifier = modifier.fillMaxSize()) {
     val isWide = maxWidth >= 720.dp
 
@@ -148,7 +146,6 @@ private fun CalculatorInputsCard(
 
     Spacer(modifier = Modifier.height(14.dp))
 
-    // Direction Toggle
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -198,7 +195,6 @@ private fun CalculatorInputsCard(
 
     Spacer(modifier = Modifier.height(14.dp))
 
-    // Balance Input + Sync button
     Row(
       modifier = Modifier.fillMaxWidth(),
       verticalAlignment = Alignment.CenterVertically,
@@ -296,6 +292,14 @@ private fun CalculatorOutputCard(
       )
     }
 
+    if (output.exceedsTenPctCap) {
+      AlertBanner(
+        title = "Risk Exceeds 10% Challenge Limit",
+        body = "Actual risk ${formatUsd(output.actualCashRisk)} (${formatPercent(output.riskPctOfBalance)}) exceeds the 10% max risk per trade rule. Adding to journal is blocked.",
+        isError = true,
+      )
+    }
+
     if (output.hasTickContractMismatch && output.tickContractWarning != null) {
       AlertBanner(
         title = "Tick vs Contract Specification Mismatch",
@@ -305,7 +309,11 @@ private fun CalculatorOutputCard(
     }
 
     DeskCard(
-      borderColor = if (output.belowMinLot) desk.loss.copy(alpha = 0.4f) else desk.goldAccent.copy(alpha = 0.45f),
+      borderColor = if (output.belowMinLot || output.exceedsTenPctCap) {
+        desk.loss.copy(alpha = 0.5f)
+      } else {
+        desk.goldAccent.copy(alpha = 0.45f)
+      },
       containerColor = MaterialTheme.colorScheme.surfaceContainer,
     ) {
       Row(
@@ -329,7 +337,7 @@ private fun CalculatorOutputCard(
       Text(
         text = "${formatLots(output.lots)} LOTS",
         style = MaterialTheme.typography.displaySmall.merge(MonoNumericStyle),
-        color = if (output.belowMinLot) desk.loss else desk.goldAccent,
+        color = if (output.belowMinLot || output.exceedsTenPctCap) desk.loss else desk.goldAccent,
       )
       Text(
         text = "Rounded down to ${settings.volumeStep} step (raw ${String.format(java.util.Locale.US, "%.4f", output.rawLots)})",
@@ -344,9 +352,9 @@ private fun CalculatorOutputCard(
       ResultRow("Risk Budget (${formatPercent(settings.riskPerTradePct)})", formatUsd(output.riskBudget))
       Spacer(modifier = Modifier.height(8.dp))
       ResultRow(
-        "Actual Cash Risk",
+        "Actual Cash Risk (${formatPercent(output.riskPctOfBalance)})",
         formatUsd(output.actualCashRisk),
-        valueColor = if (output.belowMinLot) desk.loss else MaterialTheme.colorScheme.onSurface,
+        valueColor = if (output.belowMinLot || output.exceedsTenPctCap) desk.loss else MaterialTheme.colorScheme.onSurface,
       )
       Spacer(modifier = Modifier.height(8.dp))
       ResultRow("Take-Profit (1:${trimDecimal(settings.rewardRatio)})", formatPrice(output.takeProfitPrice))
@@ -373,13 +381,24 @@ private fun CalculatorOutputCard(
         Spacer(modifier = Modifier.height(14.dp))
         Button(
           onClick = onPrefillJournal,
+          enabled = !output.exceedsTenPctCap,
           modifier = Modifier
             .fillMaxWidth()
             .testTag("calc_log_to_journal_button"),
         ) {
-          Icon(Icons.Rounded.PostAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+          Icon(
+            imageVector = if (output.exceedsTenPctCap) Icons.Rounded.Block else Icons.Rounded.PostAdd,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
           Spacer(modifier = Modifier.width(8.dp))
-          Text("Log Setup to Journal (${form.direction.name} ${formatLots(output.lots)})")
+          Text(
+            if (output.exceedsTenPctCap) {
+              "Blocked: Risk Exceeds 10% Limit"
+            } else {
+              "Log Setup to Journal (${form.direction.name} ${formatLots(output.lots)})"
+            }
+          )
         }
       }
     }

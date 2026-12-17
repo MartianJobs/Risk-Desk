@@ -97,6 +97,9 @@ object RiskCalculator {
     }
 
     val actualCashRisk = roundedLots.multiply(activeLossPerLot, MC)
+    val actualCashRiskDouble = actualCashRisk.setScale(2, RoundingMode.HALF_UP).toDouble()
+    val riskPctOfBalance = (actualCashRisk.toDouble() / currentBalance) * 100.0
+    val exceedsTenPctCap = actualCashRisk.toDouble() > currentBalance * 0.10 + 1e-6
 
     val tpDelta = bdDistance.multiply(bdR, MC)
     val tpPrice = if (direction == TradeDirection.BUY) {
@@ -130,11 +133,13 @@ object RiskCalculator {
       isValid = true,
       belowMinLot = belowMinLot,
       minLotMessage = minLotMsg,
+      exceedsTenPctCap = exceedsTenPctCap,
+      riskPctOfBalance = riskPctOfBalance,
       lots = roundedLots.setScale(4, RoundingMode.HALF_UP).toDouble(),
       rawLots = rawLots.toDouble(),
       riskBudget = bdRiskBudget.setScale(2, RoundingMode.HALF_UP).toDouble(),
       lossPerLot = activeLossPerLot.setScale(2, RoundingMode.HALF_UP).toDouble(),
-      actualCashRisk = actualCashRisk.setScale(2, RoundingMode.HALF_UP).toDouble(),
+      actualCashRisk = actualCashRiskDouble,
       takeProfitPrice = tpPrice.setScale(2, RoundingMode.HALF_UP).toDouble(),
       potentialProfit = potentialProfit.setScale(2, RoundingMode.HALF_UP).toDouble(),
       distancePrice = bdDistance.setScale(2, RoundingMode.HALF_UP).toDouble(),

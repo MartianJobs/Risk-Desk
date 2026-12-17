@@ -43,11 +43,13 @@ import com.example.ui.theme.MonoNumericStyle
 @Composable
 fun StreaksScreen(
   startBalanceInput: String,
+  useCustomStreakBalance: Boolean,
   streaks: List<StreakRow>,
   settings: DeskSettings,
   actualBalance: Double,
   qualifiedBalance: Double,
   onStartBalanceChange: (String) -> Unit,
+  onSyncActualBalance: () -> Unit,
   onUsePresetBalance: (Double) -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -64,7 +66,18 @@ fun StreaksScreen(
     ) {
       item {
         DeskCard(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-          Text("Losing Streak Simulator (1–20 Losses)", style = MaterialTheme.typography.titleLarge)
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text("Losing Streak Simulator (1–20)", style = MaterialTheme.typography.titleLarge)
+            StatusPill(
+              label = if (useCustomStreakBalance) "Custom" else "Following Actual",
+              containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+              contentColor = if (useCustomStreakBalance) MaterialTheme.colorScheme.onSurfaceVariant else desk.goldAccent,
+            )
+          }
           Spacer(modifier = Modifier.height(4.dp))
           Text(
             text = "Compounding at ${formatPercent(settings.riskPerTradePct)} risk per trade (cent-rounded per trade).",
@@ -92,14 +105,14 @@ fun StreaksScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             FilterChip(
-              selected = false,
-              onClick = { onUsePresetBalance(settings.startingBalance) },
-              label = { Text("Start (${formatUsd(settings.startingBalance)})") },
+              selected = !useCustomStreakBalance,
+              onClick = onSyncActualBalance,
+              label = { Text("Follow Actual (${formatUsd(actualBalance)})") },
             )
             FilterChip(
               selected = false,
-              onClick = { onUsePresetBalance(actualBalance) },
-              label = { Text("Actual (${formatUsd(actualBalance)})") },
+              onClick = { onUsePresetBalance(settings.startingBalance) },
+              label = { Text("Start (${formatUsd(settings.startingBalance)})") },
             )
             FilterChip(
               selected = false,
@@ -204,7 +217,6 @@ private fun StreakCurveChart(
     val maxVal = startVal * 1.002
     val span = (maxVal - minVal).coerceAtLeast(1.0)
 
-    // Horizontal guide lines
     for (i in 0..3) {
       val y = size.height * (i / 3f)
       drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)

@@ -50,18 +50,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.domain.ChallengeEngine
 import com.example.domain.DashboardSummary
+import com.example.domain.DeskSettings
 import com.example.domain.EvaluatedPosition
 import com.example.domain.PartialClose
 import com.example.domain.TradeDirection
 import com.example.domain.TradePosition
 import com.example.ui.theme.LocalDeskColors
 import com.example.ui.theme.MonoNumericStyle
-import java.time.LocalDateTime
 import java.util.UUID
 
 enum class JournalFilter { ALL, OPEN, CLOSED, FLAGGED }
@@ -69,6 +68,7 @@ enum class JournalFilter { ALL, OPEN, CLOSED, FLAGGED }
 @Composable
 fun JournalScreen(
   summary: DashboardSummary,
+  settings: DeskSettings,
   prefillDraft: TradePosition?,
   onConsumePrefill: () -> Unit,
   onUpsertPosition: (TradePosition) -> Unit,
@@ -110,7 +110,6 @@ fun JournalScreen(
       contentPadding = PaddingValues(16.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      // Sticky Dual Balance & Action Header
       item {
         DeskCard(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
           Row(
@@ -149,7 +148,7 @@ fun JournalScreen(
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Text(
-              text = "All times MT5 server time",
+              text = "MT5 server (${ChallengeEngine.formatUtcOffset(settings.serverUtcOffsetHours)})",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -168,7 +167,6 @@ fun JournalScreen(
         }
       }
 
-      // Filter Chips
       item {
         Row(
           modifier = Modifier
@@ -247,6 +245,7 @@ fun JournalScreen(
   if (showAddEditDialog) {
     AddEditPositionDialog(
       initial = editingPosition,
+      settings = settings,
       onDismiss = { showAddEditDialog = false },
       onSave = { saved ->
         onUpsertPosition(saved)
@@ -259,6 +258,7 @@ fun JournalScreen(
   if (targetForPartial != null) {
     AddPartialCloseDialog(
       position = targetForPartial,
+      settings = settings,
       onDismiss = { partialCloseTarget = null },
       onSave = { pc ->
         onAddPartialClose(targetForPartial.id, pc)
@@ -359,7 +359,7 @@ private fun PositionCard(
         style = MaterialTheme.typography.bodyMedium.merge(MonoNumericStyle),
       )
       Text(
-        text = "SL: ${pos.stopLoss?.let { formatPrice(it) } ?: "NONE"}",
+        text = "Init SL: ${pos.stopLoss?.let { formatPrice(it) } ?: "NONE"}",
         style = MaterialTheme.typography.bodyMedium.merge(MonoNumericStyle),
         color = if (pos.stopLoss == null) desk.loss else MaterialTheme.colorScheme.onSurface,
       )
@@ -367,6 +367,15 @@ private fun PositionCard(
         text = evaluated.riskAtOpenDollars?.let { "Risk: ${formatUsd(it)}" } ?: "Risk: N/A",
         style = MaterialTheme.typography.bodySmall.merge(MonoNumericStyle),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+
+    if (pos.movedStopLoss != null) {
+      Spacer(modifier = Modifier.height(4.dp))
+      Text(
+        text = "Moved SL (trailing / profit lock): ${formatPrice(pos.movedStopLoss)}",
+        style = MaterialTheme.typography.bodySmall.merge(MonoNumericStyle),
+        color = desk.profit,
       )
     }
 
@@ -473,18 +482,20 @@ private fun PositionCard(
 @Composable
 private fun AddEditPositionDialog(
   initial: TradePosition?,
+  settings: DeskSettings,
   onDismiss: () -> Unit,
   onSave: (TradePosition) -> Unit,
 ) {
   val desk = LocalDeskColors.current
-  val defaultOpen = remember(initial) {
-    initial?.openTimeServer ?: LocalDateTime.now().format(ChallengeEngine.DISPLAY_FORMATTER)
+  val defaultOpen = remember(initial, settings) {
+    initial?.openTimeServer ?: ChallengeEngine.currentMt5ServerNow(settings).format(ChallengeEngine.DISPLAY_FORMATTER)
   }
 
   var direction by remember(initial) { mutableStateOf(initial?.direction ?: TradeDirection.BUY) }
   var lotsInput by remember(initial) { mutableStateOf(initial?.lots?.let { formatLots(it) } ?: "0.25") }
   var entryInput by remember(initial) { mutableStateOf(initial?.entryPrice?.let { formatPrice(it) } ?: "2650.00") }
   var stopInput by remember(initial) { mutableStateOf(initial?.stopLoss?.let { formatPrice(it) } ?: "2645.00") }
+  var movedStopInput by remember(initial) { mutableStateOf(initial?.movedStopLoss?.let { formatPrice(it) } ?: "") }
   var openTimeInput by remember(initial) { mutableStateOf(defaultOpen) }
   val partialCloses = remember(initial) {
     mutableStateListOf<PartialClose>().apply {
@@ -492,7 +503,6 @@ private fun AddEditPositionDialog(
     }
   }
 
-  // Quick single/partial close adder inside dialog
   var closeLotsInput by remember { mutableStateOf("") }
   var closeTimeInput by remember { mutableStateOf("") }
   var closePnlInput by remember { mutableStateOf("") }
@@ -545,7 +555,16 @@ private fun AddEditPositionDialog(
         OutlinedTextField(
           value = stopInput,
           onValueChange = { stopInput = it },
-          label = { Text("Stop-Loss (blank = no SL, flagged)") },
+          label = { Text("Initial Stop-Loss (blank = no SL, flagged)") },
+          singleLine = true,
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+          modifier = Modifier.fillMaxWidth(),
+        )
+
+        OutlinedTextField(
+          value = movedStopInput,
+          onValueChange = { movedStopInput = it },
+          label = { Text("Moved SL (opt., e.g. BE or in profit)") },
           singleLine = true,
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
           modifier = Modifier.fillMaxWidth(),
@@ -612,7 +631,8 @@ private fun AddEditPositionDialog(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           TextButton(
             onClick = {
-              val openDt = ChallengeEngine.parseServerTime(openTimeInput) ?: LocalDateTime.now()
+              val openDt = ChallengeEngine.parseServerTime(openTimeInput)
+                ?: ChallengeEngine.currentMt5ServerNow(settings)
               closeTimeInput = openDt.plusMinutes(5).format(ChallengeEngine.DISPLAY_FORMATTER)
               if (closeLotsInput.isBlank()) closeLotsInput = lotsInput
             },
@@ -653,16 +673,26 @@ private fun AddEditPositionDialog(
           val lotsVal = lotsInput.toDoubleOrNull()
           val entryVal = entryInput.toDoubleOrNull()
           val stopVal = if (stopInput.isBlank()) null else stopInput.toDoubleOrNull()
+          val movedStopVal = if (movedStopInput.isBlank()) null else movedStopInput.toDoubleOrNull()
           val openDt = ChallengeEngine.parseServerTime(openTimeInput)
           if (lotsVal == null || lotsVal <= 0.0 || entryVal == null || entryVal <= 0.0 || openDt == null) {
             formError = "Valid lots, entry price, and open server time are required."
             return@Button
           }
           if (stopInput.isNotBlank() && (stopVal == null || stopVal <= 0.0)) {
-            formError = "Stop-loss must be blank or a positive price."
+            formError = "Initial stop-loss must be blank or a positive price."
             return@Button
           }
-          // If user typed a pending close row without clicking "+ Append Close", include it
+          val sideError = ChallengeEngine.validatePositionStop(direction, entryVal, stopVal)
+          if (sideError != null) {
+            formError = sideError
+            return@Button
+          }
+          if (movedStopInput.isNotBlank() && (movedStopVal == null || movedStopVal <= 0.0)) {
+            formError = "Moved stop-loss must be blank or a positive price."
+            return@Button
+          }
+
           val finalCloses = partialCloses.toMutableList()
           if (closePnlInput.isNotBlank() || closeTimeInput.isNotBlank()) {
             val cLots = closeLotsInput.ifBlank { lotsInput }.toDoubleOrNull()
@@ -694,6 +724,7 @@ private fun AddEditPositionDialog(
               lots = lotsVal,
               entryPrice = entryVal,
               stopLoss = stopVal,
+              movedStopLoss = movedStopVal,
               openTimeServer = openDt.format(ChallengeEngine.DISPLAY_FORMATTER),
               partialCloses = finalCloses,
             )
@@ -713,13 +744,14 @@ private fun AddEditPositionDialog(
 @Composable
 private fun AddPartialCloseDialog(
   position: TradePosition,
+  settings: DeskSettings,
   onDismiss: () -> Unit,
   onSave: (PartialClose) -> Unit,
 ) {
   val desk = LocalDeskColors.current
   var lotsInput by remember(position) { mutableStateOf(formatLots(position.remainingLots)) }
-  var closeTimeInput by remember(position) {
-    mutableStateOf(LocalDateTime.now().format(ChallengeEngine.DISPLAY_FORMATTER))
+  var closeTimeInput by remember(position, settings) {
+    mutableStateOf(ChallengeEngine.currentMt5ServerNow(settings).format(ChallengeEngine.DISPLAY_FORMATTER))
   }
   var netPnlInput by remember { mutableStateOf("") }
   var error by remember { mutableStateOf<String?>(null) }

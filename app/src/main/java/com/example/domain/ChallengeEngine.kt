@@ -2,12 +2,15 @@ package com.example.domain
 
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 object ChallengeEngine {
 
@@ -28,6 +31,58 @@ object ChallengeEngine {
       }
     }
     return null
+  }
+
+  fun parseServerDate(raw: String?): LocalDate? {
+    if (raw.isNullOrBlank()) return null
+    return runCatching { LocalDate.parse(raw.trim()) }.getOrNull()
+  }
+
+  fun currentMt5ServerNow(settings: DeskSettings, nowInstant: Instant = Instant.now()): LocalDateTime {
+    val offsetSeconds = (settings.serverUtcOffsetHours.coerceIn(-12.0, 14.0) * 3600.0).roundToInt()
+    val zoneOffset = ZoneOffset.ofTotalSeconds(offsetSeconds)
+    val zonedNow = LocalDateTime.ofInstant(nowInstant, zoneOffset)
+    val customDate = parseServerDate(settings.customServerDateOverride)
+    return if (customDate != null) {
+      LocalDateTime.of(customDate, zonedNow.toLocalTime())
+    } else {
+      zonedNow
+    }
+  }
+
+  fun currentMt5ServerDate(settings: DeskSettings, nowInstant: Instant = Instant.now()): LocalDate {
+    return currentMt5ServerNow(settings, nowInstant).toLocalDate()
+  }
+
+  fun formatUtcOffset(offsetHours: Double): String {
+    val sign = if (offsetHours >= 0.0) "+" else "-"
+    val absHours = abs(offsetHours)
+    val whole = absHours.toInt()
+    val mins = ((absHours - whole) * 60.0).roundToInt()
+    return if (mins == 0) {
+      "UTC$sign$whole"
+    } else {
+      String.format(java.util.Locale.US, "UTC%s%d:%02d", sign, whole, mins)
+    }
+  }
+
+  fun validatePositionStop(
+    direction: TradeDirection,
+    entryPrice: Double,
+    initialStopLoss: Double?,
+  ): String? {
+    if (initialStopLoss == null) return null
+    if (!initialStopLoss.isFinite() || initialStopLoss <= 0.0) {
+      return "Initial stop-loss must be positive."
+    }
+    return when (direction) {
+      TradeDirection.BUY -> if (initialStopLoss >= entryPrice) {
+        "BUY initial stop-loss must be strictly below entry price. Store a stop moved into profit in 'Moved SL'."
+      } else null
+      TradeDirection.SELL -> if (initialStopLoss <= entryPrice) {
+        "SELL initial stop-loss must be strictly above entry price. Store a stop moved into profit in 'Moved SL'."
+      } else null
+    }
   }
 
   fun extractServerDate(raw: String): String {
@@ -72,37 +127,33 @@ object ChallengeEngine {
 
   private sealed interface TimelineEvent {
     val time: LocalDateTime
-    val priority: Int // 0 = close, 1 = open (closes at exact same timestamp free slot/update balance first)
 
     data class CloseEvent(
       override val time: LocalDateTime,
       val positionId: String,
       val partialClose: PartialClose,
       val fullyClosesPosition: Boolean,
-    ) : TimelineEvent {
-      override val priority: Int = 0
-    }
+    ) : TimelineEvent
 
     data class OpenEvent(
       override val time: LocalDateTime,
       val position: TradePosition,
-    ) : TimelineEvent {
-      override val priority: Int = 1
-    }
+    ) : TimelineEvent
   }
 
   fun evaluateDashboard(
     positions: List<TradePosition>,
     settings: DeskSettings,
     assumptions: RuleAssumptions,
-    selectedServerDate: String = LocalDate.now().toString(),
+    selectedServerDate: String = currentMt5ServerDate(settings).toString(),
   ): DashboardSummary {
-    val parsedPositions = positions.mapNotNull { pos ->
-      val openDt = parseServerTime(pos.openTimeServer)
-      pos to openDt
+    val currentServerDateStr = currentMt5ServerDate(settings).toString()
+    val parsedPositions = positions.map { pos ->
+      pos to parseServerTime(pos.openTimeServer)
     }
 
-    val events = mutableListOf<TimelineEvent>()
+    val openEventsByTime = sortedMapOf<LocalDateTime, MutableList<TimelineEvent.OpenEvent>>()
+    val closeEventsByTime = sortedMapOf<LocalDateTime, MutableList<TimelineEvent.CloseEvent>>()
     val invalidTimestampPositions = mutableSetOf<String>()
 
     for ((pos, openDt) in parsedPositions) {
@@ -110,7 +161,8 @@ object ChallengeEngine {
         invalidTimestampPositions.add(pos.id)
         continue
       }
-      events.add(TimelineEvent.OpenEvent(openDt, pos))
+      openEventsByTime.getOrPut(openDt) { mutableListOf() }
+        .add(TimelineEvent.OpenEvent(openDt, pos))
 
       val sortedCloses = pos.partialCloses
         .mapNotNull { pc -> parseServerTime(pc.closeTimeServer)?.let { pc to it } }
@@ -124,11 +176,12 @@ object ChallengeEngine {
       for ((pc, closeDt) in sortedCloses) {
         cumulativeClosed += pc.lotsClosed
         val closesPos = (pos.lots - cumulativeClosed) <= 0.0001
-        events.add(TimelineEvent.CloseEvent(closeDt, pos.id, pc, closesPos))
+        closeEventsByTime.getOrPut(closeDt) { mutableListOf() }
+          .add(TimelineEvent.CloseEvent(closeDt, pos.id, pc, closesPos))
       }
     }
 
-    events.sortWith(compareBy<TimelineEvent> { it.time }.thenBy { it.priority })
+    val allTimestamps = (openEventsByTime.keys + closeEventsByTime.keys).toSortedSet()
 
     val activeOpenPositions = linkedMapOf<String, TradePosition>()
     var realizedActualPnl = 0.0
@@ -136,6 +189,7 @@ object ChallengeEngine {
     var dayOpeningBalance = settings.startingBalance
     var dayClosedPnl = 0.0
     var dayCapBreached = false
+    val dailyCapBreachedDates = linkedSetOf<String>()
 
     val flagsById = mutableMapOf<String, MutableList<FlagReason>>()
     val balanceAtOpenById = mutableMapOf<String, Double>()
@@ -144,12 +198,7 @@ object ChallengeEngine {
     val riskPctById = mutableMapOf<String, Double?>()
 
     fun rollDayIfNeeded(date: LocalDate) {
-      if (currentDay == null) {
-        currentDay = date
-        dayOpeningBalance = settings.startingBalance + realizedActualPnl
-        dayClosedPnl = 0.0
-        dayCapBreached = false
-      } else if (date != currentDay) {
+      if (currentDay == null || date != currentDay) {
         currentDay = date
         dayOpeningBalance = settings.startingBalance + realizedActualPnl
         dayClosedPnl = 0.0
@@ -157,91 +206,119 @@ object ChallengeEngine {
       }
     }
 
-    for (event in events) {
-      rollDayIfNeeded(event.time.toLocalDate())
-      when (event) {
-        is TimelineEvent.CloseEvent -> {
-          realizedActualPnl += event.partialClose.netPnl
-          dayClosedPnl += event.partialClose.netPnl
-          if (event.fullyClosesPosition) {
-            activeOpenPositions.remove(event.positionId)
-          } else {
-            val existing = activeOpenPositions[event.positionId]
-            if (existing != null) {
-              // Update remaining lots tracking implicitly via activeOpenPositions entry
-            }
-          }
-          val dayCap = max(0.0, dayOpeningBalance * 0.30)
-          val closedLoss = max(0.0, -dayClosedPnl)
-          if (dayOpeningBalance <= 0.0 || closedLoss >= dayCap) {
-            dayCapBreached = true
+    fun applyCloseEvent(closeEvent: TimelineEvent.CloseEvent) {
+      realizedActualPnl += closeEvent.partialClose.netPnl
+      dayClosedPnl += closeEvent.partialClose.netPnl
+      if (closeEvent.fullyClosesPosition) {
+        activeOpenPositions.remove(closeEvent.positionId)
+      }
+      val dayCap = max(0.0, dayOpeningBalance * 0.30)
+      val closedLoss = max(0.0, -dayClosedPnl)
+      if (dayOpeningBalance <= 0.0 || (dayCap > 0.0 && closedLoss >= dayCap)) {
+        dayCapBreached = true
+        currentDay?.let { dailyCapBreachedDates.add(it.toString()) }
+      }
+    }
+
+    fun applyOpenEvent(openEvent: TimelineEvent.OpenEvent) {
+      val pos = openEvent.position
+      val reasons = flagsById.getOrPut(pos.id) { mutableListOf() }
+      val balanceAtOpen = settings.startingBalance + realizedActualPnl
+      balanceAtOpenById[pos.id] = balanceAtOpen
+
+      val simBefore = activeOpenPositions.size
+      simultaneousCountById[pos.id] = simBefore + 1
+      if (simBefore >= 4) {
+        reasons.add(
+          FlagReason(
+            FlagReasonCode.FIFTH_SIMULTANEOUS_POSITION,
+            "5th+ simultaneous open trade (${simBefore + 1} concurrent, max 4)",
+          )
+        )
+      }
+
+      val stopRisk = computeStopRiskDollars(pos, settings)
+      riskDollarsById[pos.id] = stopRisk
+      val riskPct = if (stopRisk != null && balanceAtOpen > 0.0) {
+        (stopRisk / balanceAtOpen) * 100.0
+      } else {
+        null
+      }
+      riskPctById[pos.id] = riskPct
+
+      if (pos.stopLoss == null || pos.stopLoss <= 0.0) {
+        if (assumptions.flagTradeWithoutStopLoss) {
+          reasons.add(
+            FlagReason(
+              FlagReasonCode.NO_STOP_LOSS,
+              "No stop-loss set (challenge rule assumption)",
+            )
+          )
+        }
+      } else if (stopRisk != null) {
+        if (balanceAtOpen <= 0.0 || stopRisk > balanceAtOpen * 0.10 + 1e-6) {
+          val pctStr = riskPct?.let { String.format(java.util.Locale.US, "%.2f%%", it) } ?: ">10%"
+          reasons.add(
+            FlagReason(
+              FlagReasonCode.RISK_OVER_10_PCT,
+              "Open risk $${formatMoney(stopRisk)} ($pctStr) exceeds 10% of $${formatMoney(balanceAtOpen)}",
+            )
+          )
+        }
+      }
+
+      val dayCap = max(0.0, dayOpeningBalance * 0.30)
+      val closedLossSoFar = max(0.0, -dayClosedPnl)
+      val openRiskBeforeThis = if (assumptions.dailyLossIncludesOpenStopRisk) {
+        activeOpenPositions.values.sumOf { computeStopRiskDollars(it, settings) ?: 0.0 }
+      } else {
+        0.0
+      }
+      if (dayCapBreached || (dayCap > 0.0 && (closedLossSoFar + openRiskBeforeThis) >= dayCap)) {
+        dayCapBreached = true
+        currentDay?.let { dailyCapBreachedDates.add(it.toString()) }
+        reasons.add(
+          FlagReason(
+            FlagReasonCode.OPENED_AFTER_DAILY_LOSS_CAP,
+            "Opened after 30% daily loss cap ($${formatMoney(dayCap)}) was reached",
+          )
+        )
+      }
+
+      activeOpenPositions[pos.id] = pos
+    }
+
+    for (timestamp in allTimestamps) {
+      rollDayIfNeeded(timestamp.toLocalDate())
+
+      val closesAtT = closeEventsByTime[timestamp].orEmpty()
+      val opensAtT = openEventsByTime[timestamp].orEmpty()
+      val openedAtTIds = opensAtT.map { it.position.id }.toSet()
+
+      // 1. Process closes of earlier positions (already in activeOpenPositions, not opening at T)
+      for (closeEvent in closesAtT) {
+        if (closeEvent.positionId !in openedAtTIds) {
+          applyCloseEvent(closeEvent)
+        }
+      }
+
+      // 2. Process opens at T, immediately followed by any same-timestamp closes for that position
+      for (openEvent in opensAtT) {
+        applyOpenEvent(openEvent)
+        for (sameTimeClose in closesAtT) {
+          if (sameTimeClose.positionId == openEvent.position.id) {
+            applyCloseEvent(sameTimeClose)
           }
         }
+      }
 
-        is TimelineEvent.OpenEvent -> {
-          val pos = event.position
-          val reasons = flagsById.getOrPut(pos.id) { mutableListOf() }
-          val balanceAtOpen = settings.startingBalance + realizedActualPnl
-          balanceAtOpenById[pos.id] = balanceAtOpen
-
-          val simBefore = activeOpenPositions.size
-          simultaneousCountById[pos.id] = simBefore + 1
-          if (simBefore >= 4) {
-            reasons.add(
-              FlagReason(
-                FlagReasonCode.FIFTH_SIMULTANEOUS_POSITION,
-                "5th+ simultaneous open trade (${simBefore + 1} concurrent, max 4)",
-              )
-            )
-          }
-
-          val stopRisk = computeStopRiskDollars(pos, settings)
-          riskDollarsById[pos.id] = stopRisk
-          val riskPct = if (stopRisk != null && balanceAtOpen > 0.0) {
-            (stopRisk / balanceAtOpen) * 100.0
-          } else {
-            null
-          }
-          riskPctById[pos.id] = riskPct
-
-          if (pos.stopLoss == null || pos.stopLoss <= 0.0) {
-            if (assumptions.flagTradeWithoutStopLoss) {
-              reasons.add(
-                FlagReason(
-                  FlagReasonCode.NO_STOP_LOSS,
-                  "No stop-loss set (challenge rule assumption)",
-                )
-              )
-            }
-          } else if (stopRisk != null) {
-            if (balanceAtOpen <= 0.0 || stopRisk > balanceAtOpen * 0.10 + 1e-6) {
-              val pctStr = riskPct?.let { String.format(java.util.Locale.US, "%.2f%%", it) } ?: ">10%"
-              reasons.add(
-                FlagReason(
-                  FlagReasonCode.RISK_OVER_10_PCT,
-                  "Open risk $${formatMoney(stopRisk)} ($pctStr) exceeds 10% of $${formatMoney(balanceAtOpen)}",
-                )
-              )
-            }
-          }
-
-          val dayCap = max(0.0, dayOpeningBalance * 0.30)
-          val closedLossSoFar = max(0.0, -dayClosedPnl)
-          val openRiskBeforeThis = if (assumptions.dailyLossIncludesOpenStopRisk) {
-            activeOpenPositions.values.sumOf { computeStopRiskDollars(it, settings) ?: 0.0 }
-          } else {
-            0.0
-          }
-          if (dayCapBreached || (closedLossSoFar + openRiskBeforeThis) >= dayCap) {
-            reasons.add(
-              FlagReason(
-                FlagReasonCode.OPENED_AFTER_DAILY_LOSS_CAP,
-                "Opened after 30% daily loss cap ($${formatMoney(dayCap)}) was reached",
-              )
-            )
-          }
-
-          activeOpenPositions[pos.id] = pos
+      // If dailyLossIncludesOpenStopRisk is enabled, check whether remaining active open risk pushed today over 30%
+      if (assumptions.dailyLossIncludesOpenStopRisk) {
+        val dayCap = max(0.0, dayOpeningBalance * 0.30)
+        val closedLoss = max(0.0, -dayClosedPnl)
+        val openRiskNow = activeOpenPositions.values.sumOf { computeRemainingStopRiskDollars(it, settings) ?: 0.0 }
+        if (dayCap > 0.0 && (closedLoss + openRiskNow) >= dayCap) {
+          currentDay?.let { dailyCapBreachedDates.add(it.toString()) }
         }
       }
     }
@@ -323,11 +400,7 @@ object ChallengeEngine {
     val flaggedPct = if (allCount == 0) 0.0 else (flaggedCount.toDouble() / allCount.toDouble()) * 100.0
 
     // Selected server date daily loss calculation
-    val selDateParsed = try {
-      LocalDate.parse(selectedServerDate)
-    } catch (_: Exception) {
-      LocalDate.now()
-    }
+    val selDateParsed = parseServerDate(selectedServerDate) ?: currentMt5ServerDate(settings)
 
     val priorClosesPnl = positions.flatMap { it.partialCloses }.sumOf { pc ->
       val d = parseServerTime(pc.closeTimeServer)?.toLocalDate()
@@ -340,7 +413,7 @@ object ChallengeEngine {
     }
     val todayClosedLoss = max(0.0, -todayClosedPnl)
 
-    val openPositions = evaluatedPositions.filter { !it.position.isFullyClosed }
+    val openPositions = evaluatedPositions.filter { it.position.id in activeOpenPositions }
     val openPositionsCount = openPositions.size
     val hasOpenWithoutSl = openPositions.any { it.position.stopLoss == null || it.position.stopLoss <= 0.0 }
     val totalOpenRiskDollars = openPositions.sumOf {
@@ -359,6 +432,10 @@ object ChallengeEngine {
     }
     val todayChallengeCap = max(0.0, todayOpeningBalance * 0.30)
     val todayPersonalLimit = max(0.0, todayOpeningBalance * (settings.personalDailyLossPct / 100.0))
+
+    if (todayChallengeCap > 0.0 && todayEffectiveDailyLoss >= todayChallengeCap) {
+      dailyCapBreachedDates.add(selDateParsed.toString())
+    }
 
     // Consecutive losses (trailing closed positions sorted by final close time)
     val closedChrono = evaluatedPositions
@@ -405,20 +482,24 @@ object ChallengeEngine {
 
     // Challenge status
     val statusReasons = mutableListOf<String>()
-    val dailyCapExceeded = todayEffectiveDailyLoss >= todayChallengeCap && todayChallengeCap > 0.0
-    val flaggedDisqualified = flaggedPct > 25.0
-    val approachingFlagLimit = flaggedCount > 0 && flaggedPct >= 20.0
+    val anyDailyCapBreached = dailyCapBreachedDates.isNotEmpty()
+    val flaggedDisqualified = flaggedPct > 25.0 + 1e-9
+    val approachingFlagRange = flaggedCount > 0 && flaggedPct >= 20.0 - 1e-9 && flaggedPct <= 25.0 + 1e-9
     val tooManySimultaneous = openPositionsCount > 4
 
+    val approachingWarning = if (approachingFlagRange) {
+      "Flagged share is ${formatPct(flaggedPct)}% (20–25% warning range). Exceeding 25% will put the challenge at risk of disqualification."
+    } else {
+      null
+    }
+
     val status = when {
-      flaggedDisqualified || dailyCapExceeded || approachingFlagLimit || tooManySimultaneous -> {
+      flaggedDisqualified || anyDailyCapBreached || tooManySimultaneous -> {
         if (flaggedDisqualified) {
           statusReasons.add("Flagged positions (${formatPct(flaggedPct)}%) exceed 25% limit")
-        } else if (approachingFlagLimit) {
-          statusReasons.add("Flagged positions (${formatPct(flaggedPct)}%) near 25% limit")
         }
-        if (dailyCapExceeded) {
-          statusReasons.add("Daily loss reached 30% challenge cap")
+        if (anyDailyCapBreached) {
+          statusReasons.add("30% daily loss cap reached on: ${dailyCapBreachedDates.joinToString(", ")}")
         }
         if (tooManySimultaneous) {
           statusReasons.add("$openPositionsCount open positions exceed max 4")
@@ -448,6 +529,7 @@ object ChallengeEngine {
       allPositionsCount = allCount,
       flaggedPositionsCount = flaggedCount,
       flaggedPercentage = flaggedPct,
+      currentMt5ServerDate = currentServerDateStr,
       selectedServerDate = selDateParsed.toString(),
       todayOpeningBalance = todayOpeningBalance,
       todayClosedPnl = todayClosedPnl,
@@ -459,9 +541,11 @@ object ChallengeEngine {
       todayEffectiveDailyLoss = todayEffectiveDailyLoss,
       todayChallengeCapDollars = todayChallengeCap,
       todayPersonalLimitDollars = todayPersonalLimit,
+      dailyCapBreachedDates = dailyCapBreachedDates.toList(),
       consecutiveLosses = consecutiveLosses,
       status = status,
       statusReasons = statusReasons,
+      approachingDisqualificationWarning = approachingWarning,
       personalWarnings = personalWarnings,
       evaluatedPositions = evaluatedPositions,
     )
@@ -472,7 +556,11 @@ object ChallengeEngine {
     riskPerTradePct: Double,
     maxLosses: Int = 20,
   ): List<StreakRow> {
-    if (startingBalance <= 0.0 || riskPerTradePct <= 0.0) return emptyList()
+    if (!startingBalance.isFinite() || startingBalance <= 0.0 ||
+      !riskPerTradePct.isFinite() || riskPerTradePct <= 0.0
+    ) {
+      return emptyList()
+    }
     val rows = mutableListOf<StreakRow>()
     var balance = BigDecimal.valueOf(startingBalance).setScale(2, RoundingMode.HALF_UP)
     val initial = balance

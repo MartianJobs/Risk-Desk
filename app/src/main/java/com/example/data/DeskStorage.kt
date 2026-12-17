@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.domain.ChallengeEngine
 import com.example.domain.DeskSettings
 import com.example.domain.JournalBundle
 import com.example.domain.RuleAssumptions
@@ -9,8 +10,6 @@ import com.example.domain.TradePosition
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
-import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
 
 data class PersistedDeskState(
   val settings: DeskSettings = DeskSettings(),
@@ -68,7 +67,8 @@ class DeskStorage(context: Context) {
   fun exportBundleJson(state: PersistedDeskState): String {
     val bundle = JournalBundle(
       version = 1,
-      exportedAtServer = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")),
+      exportedAtServer = ChallengeEngine.currentMt5ServerNow(state.settings)
+        .format(ChallengeEngine.DISPLAY_FORMATTER),
       settings = state.settings,
       assumptions = state.assumptions,
       positions = state.positions,
@@ -81,22 +81,122 @@ class DeskStorage(context: Context) {
     if (trimmed.isEmpty()) {
       return Result.failure(IllegalArgumentException("Imported file is empty."))
     }
+
     val bundle = runCatching { bundleAdapter.fromJson(trimmed) }.getOrNull()
     if (bundle != null) {
-      return Result.success(
+      val validated = validateState(
         PersistedDeskState(
           settings = bundle.settings,
           assumptions = bundle.assumptions,
           positions = bundle.positions,
         )
       )
+      return validated
     }
+
     val positionsOnly = runCatching { positionsAdapter.fromJson(trimmed) }.getOrNull()
     if (positionsOnly != null) {
       val current = load()
-      return Result.success(current.copy(positions = positionsOnly))
+      return validateState(current.copy(positions = positionsOnly))
     }
+
     return Result.failure(IllegalArgumentException("Unrecognized Challenge Risk Desk JSON format."))
+  }
+
+  fun validateState(state: PersistedDeskState): Result<PersistedDeskState> {
+    val s = state.settings
+    if (!s.startingBalance.isFinite() || s.startingBalance <= 0.0 ||
+      !s.riskPerTradePct.isFinite() || s.riskPerTradePct <= 0.0 ||
+      !s.rewardRatio.isFinite() || s.rewardRatio <= 0.0 ||
+      !s.contractSize.isFinite() || s.contractSize <= 0.0 ||
+      !s.volumeStep.isFinite() || s.volumeStep <= 0.0 ||
+      !s.minLot.isFinite() || s.minLot <= 0.0 ||
+      !s.commissionPerLot.isFinite() || s.commissionPerLot < 0.0 ||
+      !s.pipSize.isFinite() || s.pipSize <= 0.0 ||
+      !s.personalDailyLossPct.isFinite() || s.personalDailyLossPct <= 0.0 ||
+      !s.personalTotalOpenRiskPct.isFinite() || s.personalTotalOpenRiskPct <= 0.0 ||
+      s.personalPauseConsecutiveLosses <= 0
+    ) {
+      return Result.failure(IllegalArgumentException("Imported settings contain invalid or non-positive values."))
+    }
+
+    if (!s.serverUtcOffsetHours.isFinite() || s.serverUtcOffsetHours < -12.0 || s.serverUtcOffsetHours > 14.0) {
+      return Result.failure(IllegalArgumentException("Imported server UTC offset must be between -12 and +14 hours."))
+    }
+
+    val customDate = s.customServerDateOverride?.trim()?.takeIf { it.isNotEmpty() }
+    if (customDate != null && ChallengeEngine.parseServerDate(customDate) == null) {
+      return Result.failure(IllegalArgumentException("Imported custom server date '$customDate' is invalid (expected YYYY-MM-DD)."))
+    }
+
+    if ((s.tickSize != null) != (s.tickValue != null)) {
+      return Result.failure(IllegalArgumentException("Imported settings must specify both tickSize and tickValue, or neither."))
+    }
+    if (s.tickSize != null && (!s.tickSize.isFinite() || s.tickSize <= 0.0)) {
+      return Result.failure(IllegalArgumentException("Imported tickSize must be positive."))
+    }
+    if (s.tickValue != null && (!s.tickValue.isFinite() || s.tickValue <= 0.0)) {
+      return Result.failure(IllegalArgumentException("Imported tickValue must be positive."))
+    }
+
+    val positionIds = HashSet<String>()
+    val closeIds = HashSet<String>()
+
+    for ((idx, pos) in state.positions.withIndex()) {
+      val posId = pos.id.trim()
+      if (posId.isEmpty()) {
+        return Result.failure(IllegalArgumentException("Position #${idx + 1} has a blank ID."))
+      }
+      if (!positionIds.add(posId)) {
+        return Result.failure(IllegalArgumentException("Duplicate position ID '$posId' in imported file."))
+      }
+      if (!pos.lots.isFinite() || pos.lots <= 0.0) {
+        return Result.failure(IllegalArgumentException("Position '$posId' has invalid lots (${pos.lots})."))
+      }
+      if (!pos.entryPrice.isFinite() || pos.entryPrice <= 0.0) {
+        return Result.failure(IllegalArgumentException("Position '$posId' has invalid entry price (${pos.entryPrice})."))
+      }
+      val stopErr = ChallengeEngine.validatePositionStop(pos.direction, pos.entryPrice, pos.stopLoss)
+      if (stopErr != null) {
+        return Result.failure(IllegalArgumentException("Position '$posId': $stopErr"))
+      }
+      if (pos.movedStopLoss != null && (!pos.movedStopLoss.isFinite() || pos.movedStopLoss <= 0.0)) {
+        return Result.failure(IllegalArgumentException("Position '$posId' has invalid movedStopLoss."))
+      }
+      if (ChallengeEngine.parseServerTime(pos.openTimeServer) == null) {
+        return Result.failure(IllegalArgumentException("Position '$posId' has invalid openTimeServer '${pos.openTimeServer}'."))
+      }
+
+      var closedSum = 0.0
+      for ((cIdx, pc) in pos.partialCloses.withIndex()) {
+        val pcId = pc.id.trim()
+        if (pcId.isEmpty()) {
+          return Result.failure(IllegalArgumentException("Position '$posId' close #${cIdx + 1} has a blank ID."))
+        }
+        if (!closeIds.add(pcId)) {
+          return Result.failure(IllegalArgumentException("Duplicate partial close ID '$pcId' in imported file."))
+        }
+        if (!pc.lotsClosed.isFinite() || pc.lotsClosed <= 0.0) {
+          return Result.failure(IllegalArgumentException("Partial close '$pcId' has invalid lotsClosed (${pc.lotsClosed})."))
+        }
+        if (!pc.netPnl.isFinite()) {
+          return Result.failure(IllegalArgumentException("Partial close '$pcId' has invalid netPnl."))
+        }
+        if (pc.closePrice != null && (!pc.closePrice.isFinite() || pc.closePrice <= 0.0)) {
+          return Result.failure(IllegalArgumentException("Partial close '$pcId' has invalid closePrice."))
+        }
+        if (ChallengeEngine.parseServerTime(pc.closeTimeServer) == null) {
+          return Result.failure(IllegalArgumentException("Partial close '$pcId' has invalid closeTimeServer '${pc.closeTimeServer}'."))
+        }
+        closedSum += pc.lotsClosed
+      }
+      if (closedSum > pos.lots + 0.0001) {
+        return Result.failure(IllegalArgumentException("Position '$posId' closed lots ($closedSum) exceed total lots (${pos.lots})."))
+      }
+    }
+
+    val sanitizedSettings = s.copy(customServerDateOverride = customDate)
+    return Result.success(state.copy(settings = sanitizedSettings))
   }
 
   fun clearAll(): PersistedDeskState {

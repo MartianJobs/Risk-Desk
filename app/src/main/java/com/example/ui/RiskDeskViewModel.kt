@@ -21,9 +21,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
 import java.util.UUID
 
 enum class DeskTab {
@@ -42,17 +39,21 @@ data class CalculatorFormState(
   val useCustomBalance: Boolean = false,
 )
 
+data class PendingImportPreview(
+  val state: PersistedDeskState,
+  val fileNameHint: String? = null,
+)
+
 data class DeskUiState(
   val activeTab: DeskTab = DeskTab.DASHBOARD,
   val settings: DeskSettings = DeskSettings(),
   val assumptions: RuleAssumptions = RuleAssumptions(),
   val positions: List<TradePosition> = emptyList(),
-  val selectedServerDate: String = LocalDate.now().toString(),
+  val selectedServerDate: String = ChallengeEngine.currentMt5ServerDate(DeskSettings()).toString(),
   val dashboard: DashboardSummary = ChallengeEngine.evaluateDashboard(
     emptyList(),
     DeskSettings(),
     RuleAssumptions(),
-    LocalDate.now().toString(),
   ),
   val calculatorForm: CalculatorFormState = CalculatorFormState(),
   val calculatorOutput: CalculatorOutput = RiskCalculator.calculate(
@@ -62,10 +63,13 @@ data class DeskUiState(
     2645.0,
     DeskSettings(),
   ),
-  val streakStartBalanceInput: String = "",
+  val streakStartBalanceInput: String = "50000",
+  val useCustomStreakBalance: Boolean = false,
   val streaks: List<StreakRow> = ChallengeEngine.computeLosingStreaks(50000.0, 0.25, 20),
   val acceptanceTests: List<AcceptanceTestResult> = AcceptanceTestsRunner.runAll(),
   val prefillTradeDraft: TradePosition? = null,
+  val pendingImport: PendingImportPreview? = null,
+  val configSyncToken: Int = 0,
   val statusBannerMessage: String? = null,
 )
 
@@ -78,12 +82,12 @@ class RiskDeskViewModel(application: Application) : AndroidViewModel(application
 
   private fun buildInitialState(): DeskUiState {
     val persisted = storage.load()
-    val today = LocalDate.now().toString()
+    val todayServer = ChallengeEngine.currentMt5ServerDate(persisted.settings).toString()
     val dashboard = ChallengeEngine.evaluateDashboard(
       persisted.positions,
       persisted.settings,
       persisted.assumptions,
-      today,
+      todayServer,
     )
     val initialBalance = dashboard.actualBalance
     val balStr = formatInputDecimal(initialBalance)
@@ -98,11 +102,12 @@ class RiskDeskViewModel(application: Application) : AndroidViewModel(application
       settings = persisted.settings,
       assumptions = persisted.assumptions,
       positions = persisted.positions,
-      selectedServerDate = today,
+      selectedServerDate = todayServer,
       dashboard = dashboard,
       calculatorForm = form,
       calculatorOutput = calcOutput,
       streakStartBalanceInput = balStr,
+      useCustomStreakBalance = false,
       streaks = streaks,
       acceptanceTests = AcceptanceTestsRunner.runAll(),
     )
@@ -128,6 +133,8 @@ class RiskDeskViewModel(application: Application) : AndroidViewModel(application
     selectedDate: String = _uiState.value.selectedServerDate,
     calcForm: CalculatorFormState = _uiState.value.calculatorForm,
     streakBalanceStr: String = _uiState.value.streakStartBalanceInput,
+    useCustomStreak: Boolean = _uiState.value.useCustomStreakBalance,
+    configSyncToken: Int = _uiState.value.configSyncToken,
   ): DeskUiState {
     val dashboard = ChallengeEngine.evaluateDashboard(positions, settings, assumptions, selectedDate)
     val effectiveCalcForm = if (!calcForm.useCustomBalance) {
@@ -136,8 +143,15 @@ class RiskDeskViewModel(application: Application) : AndroidViewModel(application
       calcForm
     }
     val calcOutput = computeCalculator(effectiveCalcForm, settings)
-    val streakBal = streakBalanceStr.toDoubleOrNull() ?: dashboard.actualBalance
+
+    val effectiveStreakBalanceStr = if (!useCustomStreak) {
+      formatInputDecimal(dashboard.actualBalance)
+    } else {
+      streakBalanceStr
+    }
+    val streakBal = effectiveStreakBalanceStr.toDoubleOrNull() ?: Double.NaN
     val streaks = ChallengeEngine.computeLosingStreaks(streakBal, settings.riskPerTradePct, 20)
+
     return _uiState.value.copy(
       settings = settings,
       assumptions = assumptions,
@@ -146,8 +160,10 @@ class RiskDeskViewModel(application: Application) : AndroidViewModel(application
       dashboard = dashboard,
       calculatorForm = effectiveCalcForm,
       calculatorOutput = calcOutput,
-      streakStartBalanceInput = streakBalanceStr,
+      streakStartBalanceInput = effectiveStreakBalanceStr,
+      useCustomStreakBalance = useCustomStreak,
       streaks = streaks,
+      configSyncToken = configSyncToken,
     )
   }
 
@@ -194,10 +210,16 @@ class RiskDeskViewModel(application: Application) : AndroidViewModel(application
   fun prefillJournalFromCalculator() {
     val state = _uiState.value
     val out = state.calculatorOutput
-    if (!out.isValid || out.belowMinLot) return
+    if (!out.isValid || out.belowMinLot || out.exceedsTenPctCap) {
+      if (out.exceedsTenPctCap) {
+        showBanner("Blocked: risk exceeds 10% challenge cap.")
+      }
+      return
+    }
     val entry = state.calculatorForm.entryInput.toDoubleOrNull() ?: return
     val stop = state.calculatorForm.stopInput.toDoubleOrNull()
-    val nowServer = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
+    val nowServer = ChallengeEngine.currentMt5ServerNow(state.settings)
+      .format(ChallengeEngine.DISPLAY_FORMATTER)
     val draft = TradePosition(
       id = UUID.randomUUID().toString(),
       direction = state.calculatorForm.direction,
@@ -244,15 +266,18 @@ class RiskDeskViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun updateSettings(newSettings: DeskSettings) {
+    val oldServerToday = ChallengeEngine.currentMt5ServerDate(_uiState.value.settings).toString()
+    val newServerToday = ChallengeEngine.currentMt5ServerDate(newSettings).toString()
+    val nextSelectedDate = if (_uiState.value.selectedServerDate == oldServerToday) {
+      newServerToday
+    } else {
+      _uiState.value.selectedServerDate
+    }
     storage.saveSettings(newSettings)
     _uiState.update {
       recomputeState(
         settings = newSettings,
-        streakBalanceStr = if (!it.calculatorForm.useCustomBalance) {
-          formatInputDecimal(newSettings.startingBalance + it.dashboard.totalActualPnl)
-        } else {
-          it.streakStartBalanceInput
-        },
+        selectedDate = nextSelectedDate,
       )
     }
   }
@@ -263,12 +288,16 @@ class RiskDeskViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun updateStreakStartingBalance(value: String) {
-    _uiState.update { recomputeState(streakBalanceStr = value) }
+    _uiState.update { recomputeState(streakBalanceStr = value, useCustomStreak = true) }
+  }
+
+  fun syncStreaksToActualBalance() {
+    _uiState.update { recomputeState(useCustomStreak = false) }
   }
 
   fun useBalanceForStreaks(balance: Double) {
     val formatted = formatInputDecimal(balance)
-    _uiState.update { recomputeState(streakBalanceStr = formatted) }
+    _uiState.update { recomputeState(streakBalanceStr = formatted, useCustomStreak = true) }
   }
 
   fun exportToUri(uri: Uri) {
@@ -300,36 +329,60 @@ class RiskDeskViewModel(application: Application) : AndroidViewModel(application
       } ?: error("Unable to read selected file.")
       storage.parseImportedJson(raw).getOrThrow()
     }.onSuccess { imported ->
-      storage.saveSettings(imported.settings)
-      storage.saveAssumptions(imported.assumptions)
-      storage.savePositions(imported.positions)
-      val balStr = formatInputDecimal(imported.settings.startingBalance)
       _uiState.update {
-        recomputeState(
-          settings = imported.settings,
-          assumptions = imported.assumptions,
-          positions = imported.positions,
-          calcForm = it.calculatorForm.copy(useCustomBalance = false),
-          streakBalanceStr = balStr,
-        ).copy(statusBannerMessage = "Imported ${imported.positions.size} position(s) from file.")
+        it.copy(
+          pendingImport = PendingImportPreview(
+            state = imported,
+            fileNameHint = uri.lastPathSegment,
+          )
+        )
       }
     }.onFailure { err ->
-      showBanner("Import failed: ${err.localizedMessage ?: "Invalid file"}")
+      showBanner("Import rejected: ${err.localizedMessage ?: "Invalid file"}")
     }
+  }
+
+  fun confirmPendingImport() {
+    val pending = _uiState.value.pendingImport ?: return
+    val imported = pending.state
+    storage.saveSettings(imported.settings)
+    storage.saveAssumptions(imported.assumptions)
+    storage.savePositions(imported.positions)
+    val serverToday = ChallengeEngine.currentMt5ServerDate(imported.settings).toString()
+    _uiState.update { current ->
+      recomputeState(
+        settings = imported.settings,
+        assumptions = imported.assumptions,
+        positions = imported.positions,
+        selectedDate = serverToday,
+        calcForm = current.calculatorForm.copy(useCustomBalance = false),
+        useCustomStreak = false,
+        configSyncToken = current.configSyncToken + 1,
+      ).copy(
+        pendingImport = null,
+        statusBannerMessage = "Imported ${imported.positions.size} position(s) from file.",
+      )
+    }
+  }
+
+  fun cancelPendingImport() {
+    _uiState.update { it.copy(pendingImport = null) }
   }
 
   fun resetAll() {
     val fresh = storage.clearAll()
-    val today = LocalDate.now().toString()
+    val serverToday = ChallengeEngine.currentMt5ServerDate(fresh.settings).toString()
     val balStr = formatInputDecimal(fresh.settings.startingBalance)
-    _uiState.update {
+    _uiState.update { current ->
       recomputeState(
         settings = fresh.settings,
         assumptions = fresh.assumptions,
         positions = fresh.positions,
-        selectedDate = today,
+        selectedDate = serverToday,
         calcForm = CalculatorFormState(balanceInput = balStr),
         streakBalanceStr = balStr,
+        useCustomStreak = false,
+        configSyncToken = current.configSyncToken + 1,
       ).copy(statusBannerMessage = "Challenge Risk Desk reset to defaults.")
     }
   }

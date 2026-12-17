@@ -28,6 +28,8 @@ import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -40,6 +42,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -60,6 +63,7 @@ import com.example.ui.screens.ConfigScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.JournalScreen
 import com.example.ui.screens.StreaksScreen
+import com.example.ui.screens.formatUsd
 import com.example.ui.theme.ChallengeRiskDeskTheme
 import com.example.ui.theme.LocalDeskColors
 
@@ -233,6 +237,7 @@ fun ChallengeRiskDeskApp(viewModel: RiskDeskViewModel = viewModel()) {
               )
               DeskTab.JOURNAL -> JournalScreen(
                 summary = state.dashboard,
+                settings = state.settings,
                 prefillDraft = state.prefillTradeDraft,
                 onConsumePrefill = viewModel::consumePrefillDraft,
                 onUpsertPosition = viewModel::upsertPosition,
@@ -241,15 +246,18 @@ fun ChallengeRiskDeskApp(viewModel: RiskDeskViewModel = viewModel()) {
               )
               DeskTab.STREAKS -> StreaksScreen(
                 startBalanceInput = state.streakStartBalanceInput,
+                useCustomStreakBalance = state.useCustomStreakBalance,
                 streaks = state.streaks,
                 settings = state.settings,
                 actualBalance = state.dashboard.actualBalance,
                 qualifiedBalance = state.dashboard.qualifiedBalance,
                 onStartBalanceChange = viewModel::updateStreakStartingBalance,
+                onSyncActualBalance = viewModel::syncStreaksToActualBalance,
                 onUsePresetBalance = viewModel::useBalanceForStreaks,
               )
               DeskTab.CONFIG -> ConfigScreen(
                 settings = state.settings,
+                configSyncToken = state.configSyncToken,
                 assumptions = state.assumptions,
                 acceptanceTests = state.acceptanceTests,
                 onSaveSettings = viewModel::updateSettings,
@@ -262,6 +270,32 @@ fun ChallengeRiskDeskApp(viewModel: RiskDeskViewModel = viewModel()) {
           }
         }
       }
+    }
+
+    val pending = state.pendingImport
+    if (pending != null) {
+      AlertDialog(
+        onDismissRequest = viewModel::cancelPendingImport,
+        title = { Text("Confirm Import & Replace?") },
+        text = {
+          Text(
+            "Validated ${pending.state.positions.size} position(s), starting balance ${formatUsd(pending.state.settings.startingBalance)}, and ${pending.state.settings.riskPerTradePct}% risk per trade. Replace your current journal and settings?"
+          )
+        },
+        confirmButton = {
+          Button(
+            onClick = viewModel::confirmPendingImport,
+            modifier = Modifier.testTag("confirm_import_button"),
+          ) {
+            Text("Replace Data")
+          }
+        },
+        dismissButton = {
+          TextButton(onClick = viewModel::cancelPendingImport) {
+            Text("Cancel")
+          }
+        },
+      )
     }
   }
 }

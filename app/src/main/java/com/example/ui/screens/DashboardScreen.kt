@@ -3,7 +3,6 @@ package com.example.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -43,13 +42,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.domain.ChallengeEngine
 import com.example.domain.ChallengeStatus
 import com.example.domain.DashboardSummary
 import com.example.domain.DeskSettings
 import com.example.domain.RuleAssumptions
 import com.example.ui.theme.LocalDeskColors
 import com.example.ui.theme.MonoNumericStyle
-import java.time.LocalDate
 
 @Composable
 fun DashboardScreen(
@@ -215,6 +214,17 @@ fun DashboardScreen(
         }
       }
 
+      // 20-25% Flagged Warning Banner (warning only; does not block Qualified status)
+      if (summary.approachingDisqualificationWarning != null) {
+        item {
+          AlertBanner(
+            title = "Approaching 25% Flagged Limit",
+            body = summary.approachingDisqualificationWarning,
+            isError = false,
+          )
+        }
+      }
+
       // Personal Limit Warnings (Warn only, do not flag)
       if (summary.personalWarnings.isNotEmpty()) {
         item {
@@ -264,12 +274,13 @@ fun DashboardScreen(
 
       // Today's Loss vs 30% Challenge Cap & Personal Limit
       item {
-        val todayStr = LocalDate.now().toString()
-        val dateOptions = (listOf(todayStr) + summary.activeDates).distinct()
+        val serverToday = summary.currentMt5ServerDate
+        val dateOptions = (listOf(serverToday) + summary.activeDates).distinct()
         val challengeCap = summary.todayChallengeCapDollars.coerceAtLeast(1.0)
         val personalCap = summary.todayPersonalLimitDollars.coerceAtLeast(1.0)
         val challengeProgress = (summary.todayEffectiveDailyLoss / challengeCap).toFloat().coerceIn(0f, 1f)
         val personalProgress = (summary.todayEffectiveDailyLoss / personalCap).toFloat().coerceIn(0f, 1f)
+        val offsetLabel = ChallengeEngine.formatUtcOffset(settings.serverUtcOffsetHours)
 
         DeskCard {
           Row(
@@ -277,14 +288,32 @@ fun DashboardScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            Text(
-              text = "Daily Loss Monitor (MT5 Server Date)",
-              style = MaterialTheme.typography.titleMedium,
-            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Daily Loss Monitor ($offsetLabel)",
+                style = MaterialTheme.typography.titleMedium,
+              )
+              if (settings.customServerDateOverride != null) {
+                Text(
+                  text = "Pinned MT5 Server Date: $serverToday",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = desk.goldAccent,
+                )
+              }
+            }
             Text(
               text = if (assumptions.dailyLossIncludesOpenStopRisk) "Closed + Open SL" else "Closed Only",
               style = MaterialTheme.typography.labelSmall,
               color = desk.goldAccent,
+            )
+          }
+
+          if (summary.dailyCapBreachedDates.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            AlertBanner(
+              title = "30% Daily Cap Breached",
+              body = "30% daily loss cap was reached on: ${summary.dailyCapBreachedDates.joinToString(", ")}. Challenge remains At risk.",
+              isError = true,
             )
           }
 
@@ -300,7 +329,7 @@ fun DashboardScreen(
                 selected = summary.selectedServerDate == d,
                 onClick = { onSelectServerDate(d) },
                 label = {
-                  Text(if (d == todayStr) "Today ($d)" else d)
+                  Text(if (d == serverToday) "MT5 Today ($d)" else d)
                 },
               )
             }
@@ -534,8 +563,8 @@ private fun QualifiedTradesTile(summary: DashboardSummary, modifier: Modifier = 
 private fun FlaggedRateTile(summary: DashboardSummary, modifier: Modifier = Modifier) {
   val desk = LocalDeskColors.current
   val rateColor = when {
-    summary.flaggedPercentage > 25.0 -> desk.loss
-    summary.flaggedPercentage >= 20.0 && summary.flaggedPositionsCount > 0 -> desk.warning
+    summary.flaggedPercentage > 25.0 + 1e-9 -> desk.loss
+    summary.flaggedPercentage >= 20.0 - 1e-9 && summary.flaggedPositionsCount > 0 -> desk.warning
     else -> desk.profit
   }
   MetricTile(

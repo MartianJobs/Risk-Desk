@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -49,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.domain.AcceptanceTestResult
+import com.example.domain.ChallengeEngine
 import com.example.domain.DeskSettings
 import com.example.domain.RuleAssumptions
 import com.example.ui.theme.LocalDeskColors
@@ -57,6 +60,7 @@ import com.example.ui.theme.MonoNumericStyle
 @Composable
 fun ConfigScreen(
   settings: DeskSettings,
+  configSyncToken: Int,
   assumptions: RuleAssumptions,
   acceptanceTests: List<AcceptanceTestResult>,
   onSaveSettings: (DeskSettings) -> Unit,
@@ -81,12 +85,14 @@ fun ConfigScreen(
   var personalDailyLoss by remember { mutableStateOf(trimNum(settings.personalDailyLossPct)) }
   var personalOpenRisk by remember { mutableStateOf(trimNum(settings.personalTotalOpenRiskPct)) }
   var personalStreakPause by remember { mutableStateOf(settings.personalPauseConsecutiveLosses.toString()) }
+  var utcOffset by remember { mutableStateOf(trimNum(settings.serverUtcOffsetHours)) }
+  var customServerDate by remember { mutableStateOf(settings.customServerDateOverride ?: "") }
 
   var settingsFeedback by remember { mutableStateOf<String?>(null) }
   var settingsError by remember { mutableStateOf<String?>(null) }
   var showResetDialog by remember { mutableStateOf(false) }
 
-  LaunchedEffect(settings) {
+  LaunchedEffect(settings, configSyncToken) {
     startingBalance = trimNum(settings.startingBalance)
     riskPct = trimNum(settings.riskPerTradePct)
     rewardRatio = trimNum(settings.rewardRatio)
@@ -100,6 +106,15 @@ fun ConfigScreen(
     personalDailyLoss = trimNum(settings.personalDailyLossPct)
     personalOpenRisk = trimNum(settings.personalTotalOpenRiskPct)
     personalStreakPause = settings.personalPauseConsecutiveLosses.toString()
+    utcOffset = trimNum(settings.serverUtcOffsetHours)
+    customServerDate = settings.customServerDateOverride ?: ""
+    settingsError = null
+  }
+
+  LaunchedEffect(configSyncToken) {
+    if (configSyncToken > 0) {
+      settingsFeedback = null
+    }
   }
 
   Box(modifier = modifier.fillMaxSize()) {
@@ -178,6 +193,69 @@ fun ConfigScreen(
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
           Spacer(modifier = Modifier.height(12.dp))
 
+          Text("MT5 Server Clock & Date", style = MaterialTheme.typography.titleSmall)
+          Spacer(modifier = Modifier.height(4.dp))
+          Text(
+            text = "Current MT5 server time: ${ChallengeEngine.currentMt5ServerNow(settings).format(ChallengeEngine.DISPLAY_FORMATTER)} (${ChallengeEngine.formatUtcOffset(settings.serverUtcOffsetHours)})",
+            style = MaterialTheme.typography.bodySmall.merge(MonoNumericStyle),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Spacer(modifier = Modifier.height(8.dp))
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            FilterChip(
+              selected = utcOffset == "0" || utcOffset == "0.0",
+              onClick = { utcOffset = "0" },
+              label = { Text("UTC+0") },
+            )
+            FilterChip(
+              selected = utcOffset == "2" || utcOffset == "2.0",
+              onClick = { utcOffset = "2" },
+              label = { Text("UTC+2") },
+            )
+            FilterChip(
+              selected = utcOffset == "3" || utcOffset == "3.0",
+              onClick = { utcOffset = "3" },
+              label = { Text("UTC+3") },
+            )
+            if (customServerDate.isNotBlank()) {
+              FilterChip(
+                selected = false,
+                onClick = { customServerDate = "" },
+                label = { Text("Use Live Date") },
+              )
+            }
+          }
+          Spacer(modifier = Modifier.height(8.dp))
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedTextField(
+              value = utcOffset,
+              onValueChange = { utcOffset = it },
+              label = { Text("UTC Offset (hrs)") },
+              singleLine = true,
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+              textStyle = MaterialTheme.typography.bodyLarge.merge(MonoNumericStyle),
+              modifier = Modifier.weight(1f),
+            )
+            OutlinedTextField(
+              value = customServerDate,
+              onValueChange = { customServerDate = it },
+              label = { Text("Server Date (opt.)") },
+              placeholder = { Text("YYYY-MM-DD") },
+              singleLine = true,
+              textStyle = MaterialTheme.typography.bodyLarge.merge(MonoNumericStyle),
+              modifier = Modifier.weight(1.4f),
+            )
+          }
+
+          Spacer(modifier = Modifier.height(14.dp))
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+          Spacer(modifier = Modifier.height(12.dp))
+
           Text("Personal Risk Limits (Warn Only — Do Not Flag)", style = MaterialTheme.typography.titleSmall)
           Spacer(modifier = Modifier.height(8.dp))
           Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -211,6 +289,8 @@ fun ConfigScreen(
               val pdl = personalDailyLoss.toDoubleOrNull()
               val por = personalOpenRisk.toDoubleOrNull()
               val psp = personalStreakPause.toIntOrNull()
+              val offset = utcOffset.toDoubleOrNull()
+              val cleanDate = customServerDate.trim().takeIf { it.isNotEmpty() }
 
               if (sb == null || sb <= 0 || rp == null || rp <= 0 || rr == null || rr <= 0 ||
                 cs == null || cs <= 0 || vs == null || vs <= 0 || ml == null || ml <= 0 ||
@@ -229,6 +309,17 @@ fun ConfigScreen(
                 settingsFeedback = null
                 return@Button
               }
+              if (offset == null || !offset.isFinite() || offset < -12.0 || offset > 14.0) {
+                settingsError = "UTC offset must be between -12 and +14 hours."
+                settingsFeedback = null
+                return@Button
+              }
+              if (cleanDate != null && ChallengeEngine.parseServerDate(cleanDate) == null) {
+                settingsError = "Server date override must be blank or YYYY-MM-DD (e.g. 2026-12-17)."
+                settingsFeedback = null
+                return@Button
+              }
+
               settingsError = null
               settingsFeedback = "Settings saved locally."
               onSaveSettings(
@@ -246,6 +337,8 @@ fun ConfigScreen(
                   personalDailyLossPct = pdl,
                   personalTotalOpenRiskPct = por,
                   personalPauseConsecutiveLosses = psp,
+                  serverUtcOffsetHours = offset,
+                  customServerDateOverride = cleanDate,
                 )
               )
             },
@@ -312,7 +405,7 @@ fun ConfigScreen(
               Text("• Daily loss cap: 30% of that server day's opening balance", style = MaterialTheme.typography.bodySmall)
               Text("• Duration: minimum 3 minutes, maximum 24 hours", style = MaterialTheme.typography.bodySmall)
               Text("• Minimum 4 active trading days & 5 qualified closed positions", style = MaterialTheme.typography.bodySmall)
-              Text("• Disqualified if > 25% of positions breach rules", style = MaterialTheme.typography.bodySmall)
+              Text("• Disqualified if > 25% of positions breach rules (20–25% warns only)", style = MaterialTheme.typography.bodySmall)
               Text("• Flagged trade profits excluded from qualified balance; losses still count", style = MaterialTheme.typography.bodySmall)
             }
           }
